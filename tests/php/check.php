@@ -12,7 +12,7 @@ use Acme\PetClient\Model\Error;
 use Acme\PetClient\Model\NewPet;
 use Acme\PetClient\Model\NewPetOwner;
 use Acme\PetClient\Model\Pet;
-use Acme\PetClient\Model\PetStatus;
+use Acme\PetClient\Enum\PetStatus;
 use Nyholm\Psr7\Factory\Psr17Factory;
 use Nyholm\Psr7\Response;
 use Psr\Http\Client\ClientInterface;

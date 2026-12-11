@@ -68,7 +68,7 @@ pub fn write(api: &Api, cfg: &Config) -> Result<(usize, usize, usize)> {
     }
     for e in &api.enums {
         files.push((
-            format!("Model/{}.php", e.class).into(),
+            format!("Enum/{}.php", e.class).into(),
             render("enum.php.j2", context! { ns, e })?,
         ));
     }

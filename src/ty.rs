@@ -1,6 +1,24 @@
 use crate::config::Config;
 
-/// PHP-side type of a schema. `p` arguments are the class prefix (e.g. `Model\`) for the calling file.
+/// Class prefixes for models and enums as seen from the file being rendered.
+#[derive(Clone, Copy)]
+pub struct Px {
+    pub model: &'static str,
+    pub enumeration: &'static str,
+}
+
+/// Inside model files: models share the namespace, enums are imported with `use`.
+pub const IN_MODEL: Px = Px {
+    model: "",
+    enumeration: "",
+};
+/// Inside the client, which imports the `Model` and `Enum` namespaces.
+pub const IN_CLIENT: Px = Px {
+    model: "Model\\",
+    enumeration: "Enum\\",
+};
+
+/// PHP-side type of a schema.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ty {
     Str,
@@ -17,7 +35,7 @@ pub enum Ty {
 }
 
 impl Ty {
-    pub fn decl(&self, p: &str) -> String {
+    pub fn decl(&self, p: Px) -> String {
         match self {
             Ty::Str => "string".into(),
             Ty::Int => "int".into(),
@@ -25,19 +43,20 @@ impl Ty {
             Ty::Bool => "bool".into(),
             Ty::Mixed => "mixed".into(),
             Ty::DateTime | Ty::Date => "\\DateTimeImmutable".into(),
-            Ty::Model(c) | Ty::Enum(c) => format!("{p}{c}"),
+            Ty::Model(c) => format!("{}{c}", p.model),
+            Ty::Enum(c) => format!("{}{c}", p.enumeration),
             Ty::List(_) | Ty::Map(_) => "array".into(),
         }
     }
 
-    pub fn nullable_decl(&self, p: &str) -> String {
+    pub fn nullable_decl(&self, p: Px) -> String {
         match self {
             Ty::Mixed => "mixed".into(),
             _ => format!("?{}", self.decl(p)),
         }
     }
 
-    pub fn doc(&self, p: &str) -> String {
+    pub fn doc(&self, p: Px) -> String {
         match self {
             Ty::List(t) => format!("list<{}>", t.doc(p)),
             Ty::Map(t) => format!("array<string, {}>", t.doc(p)),
@@ -47,6 +66,15 @@ impl Ty {
 
     pub fn is_array(&self) -> bool {
         matches!(self, Ty::List(_) | Ty::Map(_))
+    }
+
+    /// Enum classes used by this type, for `use` statements.
+    pub fn enums(&self) -> Vec<&str> {
+        match self {
+            Ty::Enum(c) => vec![c],
+            Ty::List(t) | Ty::Map(t) => t.enums(),
+            _ => vec![],
+        }
     }
 
     pub fn has_model(&self) -> bool {
@@ -67,14 +95,23 @@ impl Ty {
     }
 
     /// PHP expression turning the JSON-decoded value `e` into this type.
-    pub fn decode(&self, e: &str, p: &str) -> String {
+    pub fn decode(&self, e: &str, p: Px) -> String {
         if self.identity() {
             return e.into();
         }
         match self {
             Ty::DateTime | Ty::Date => format!("new \\DateTimeImmutable({e})"),
-            Ty::Model(c) => format!("{p}{c}::fromArray({e})"),
-            Ty::Enum(c) => format!("{p}{c}::from({e})"),
+            Ty::Model(c) => format!("{}{c}::fromArray({e})", p.model),
+            Ty::Enum(c) => format!("{}{c}::from({e})", p.enumeration),
+            // First-class callables where the item decoder is a plain static call (mago prefers them).
+            Ty::List(t) | Ty::Map(t) if matches!(**t, Ty::Model(_) | Ty::Enum(_)) => {
+                let method = if matches!(**t, Ty::Model(_)) {
+                    "fromArray"
+                } else {
+                    "from"
+                };
+                format!("array_map({}::{method}(...), {e})", t.decl(p))
+            }
             Ty::List(t) | Ty::Map(t) => {
                 format!(
                     "array_map(static fn (mixed $v): {} => {}, {e})",
@@ -87,7 +124,7 @@ impl Ty {
     }
 
     /// PHP expression turning `e` (of this type, maybe null) into a JSON-encodable value.
-    pub fn encode(&self, e: &str, nullable: bool, p: &str, cfg: &Config) -> String {
+    pub fn encode(&self, e: &str, nullable: bool, p: Px, cfg: &Config) -> String {
         if self.identity() {
             return e.into();
         }

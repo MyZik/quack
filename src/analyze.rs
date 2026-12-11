@@ -1,7 +1,7 @@
 //! Turns an OpenAPI document into render-ready models, enums and client operations.
 
 use crate::config::Config;
-use crate::ty::{Ty, php_str, regex_literal};
+use crate::ty::{IN_CLIENT, IN_MODEL, Ty, php_str, regex_literal};
 use anyhow::{Context, Result, bail};
 use heck::{ToLowerCamelCase, ToUpperCamelCase};
 use indexmap::IndexMap;
@@ -9,9 +9,6 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-
-/// Class prefix used inside the client (which imports the `Model` namespace).
-const M: &str = "Model\\";
 
 const RESERVED: &[&str] = &[
     "abstract",
@@ -115,7 +112,7 @@ pub struct Model {
     pub class: String,
     pub doc: Vec<String>,
     pub fields: Vec<Field>,
-    pub uses_assert: bool,
+    pub uses: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -329,16 +326,13 @@ pub fn analyze(root: &Value, cfg: &Config) -> Result<Api> {
         uses.push(format!("{ns}\\Exception\\ValidationException"));
         uses.push("Symfony\\Component\\Validator\\Validator\\ValidatorInterface".into());
     }
-    let mentions_model = |s: &String| s.contains(M);
-    if operations.iter().any(|o| {
-        o.params
-            .iter()
-            .chain(&o.body)
-            .chain(&o.doc)
-            .any(mentions_model)
-            || o.returns.contains(M)
-    }) {
-        uses.push(format!("{ns}\\Model"));
+    for (prefix, sub) in [(IN_CLIENT.model, "Model"), (IN_CLIENT.enumeration, "Enum")] {
+        let mentions = |s: &String| s.contains(prefix);
+        if operations.iter().any(|o| {
+            o.params.iter().chain(&o.body).chain(&o.doc).any(mentions) || o.returns.contains(prefix)
+        }) {
+            uses.push(format!("{ns}\\{sub}"));
+        }
     }
     uses.sort();
 
@@ -625,8 +619,12 @@ impl<'a> Gen<'a> {
         self.collect(s, &mut props, &mut req)?;
         let mut vars: HashSet<String> = ["this".to_string()].into();
         let mut fields = vec![];
+        let mut uses = std::collections::BTreeSet::new();
         for (name, ps) in props {
             let info = self.schema_ty(ps, &format!("{class}{}", name.to_upper_camel_case()))?;
+            for e in info.ty.enums() {
+                uses.insert(format!("{}\\Enum\\{e}", self.cfg.namespace));
+            }
             let required = req.contains(&name);
             let maybe_null = !required || info.nullable;
             let var = unique(&ident(&name.to_lower_camel_case(), "p"), &mut vars);
@@ -643,22 +641,25 @@ impl<'a> Gen<'a> {
                 };
                 info.ty.decode(
                     &format!("{value} throw new \\UnexpectedValueException({missing})"),
-                    "",
+                    IN_MODEL,
                 )
             } else if info.ty.identity() {
                 format!("{src} ?? null")
             } else if is_date {
                 format!(
                     "isset({src}) && '' !== {src} ? {} : null",
-                    info.ty.decode(&src, "")
+                    info.ty.decode(&src, IN_MODEL)
                 )
             } else {
-                format!("isset({src}) ? {} : null", info.ty.decode(&src, ""))
+                format!("isset({src}) ? {} : null", info.ty.decode(&src, IN_MODEL))
             };
             let always = required || !self.cfg.skip_null_values;
-            let to_array =
-                info.ty
-                    .encode(&format!("$this->{var}"), maybe_null && always, "", self.cfg);
+            let to_array = info.ty.encode(
+                &format!("$this->{var}"),
+                maybe_null && always,
+                IN_MODEL,
+                self.cfg,
+            );
 
             let target = self.deref(ps)?;
             let desc = ps
@@ -672,7 +673,7 @@ impl<'a> Gen<'a> {
             if info.ty.is_array() {
                 doc.push(format!(
                     "@var {}{}",
-                    info.ty.doc(""),
+                    info.ty.doc(IN_MODEL),
                     if maybe_null { "|null" } else { "" }
                 ));
             }
@@ -686,9 +687,9 @@ impl<'a> Gen<'a> {
             fields.push(Field {
                 key,
                 decl: if maybe_null {
-                    info.ty.nullable_decl("")
+                    info.ty.nullable_decl(IN_MODEL)
                 } else {
-                    info.ty.decl("")
+                    info.ty.decl(IN_MODEL)
                 },
                 var,
                 has_default: !required,
@@ -701,13 +702,15 @@ impl<'a> Gen<'a> {
         }
         // Optional parameters must come after required ones.
         fields.sort_by_key(|f| f.has_default);
-        let uses_assert = fields.iter().any(|f| !f.attributes.is_empty());
+        if fields.iter().any(|f| !f.attributes.is_empty()) {
+            uses.insert("Symfony\\Component\\Validator\\Constraints as Assert".into());
+        }
         let doc = doc_lines(self.deref(s)?.get("description").and_then(Value::as_str));
         self.models.push(Model {
             class: class.into(),
             doc,
             fields,
-            uses_assert,
+            uses: uses.into_iter().collect(),
         });
         Ok(())
     }
@@ -806,18 +809,18 @@ impl<'a> Gen<'a> {
                 "path" => replacements.push(format!(
                     "{} => rawurlencode(self::scalar({}))",
                     php_str(&format!("{{{pname}}}")),
-                    info.ty.encode(&value, nullable, M, cfg)
+                    info.ty.encode(&value, nullable, IN_CLIENT, cfg)
                 )),
                 "query" => query.push(format!(
                     "{} => {}",
                     php_str(pname),
-                    info.ty.encode(&value, nullable, M, cfg)
+                    info.ty.encode(&value, nullable, IN_CLIENT, cfg)
                 )),
                 _ => {
                     let set = format!(
                         "$request = $request->withHeader({}, self::scalar({}));",
                         php_str(pname),
-                        info.ty.encode(&value, false, M, cfg)
+                        info.ty.encode(&value, false, IN_CLIENT, cfg)
                     );
                     guarded(&mut headers, nullable, &var, vec![set]);
                 }
@@ -851,10 +854,14 @@ impl<'a> Gen<'a> {
                     validates = true;
                     lines.push(format!("$this->validate(${var});"));
                 }
+                // One call per statement: long chains are not formatted stably by mago.
                 lines.push(format!(
-                    "$request = $request->withHeader('Content-Type', {})->withBody($this->streamFactory->createStream(json_encode({}, \\JSON_THROW_ON_ERROR)));",
-                    php_str(ct),
-                    info.ty.encode(&format!("${var}"), false, M, cfg)
+                    "$request = $request->withHeader('Content-Type', {});",
+                    php_str(ct)
+                ));
+                lines.push(format!(
+                    "$request = $request->withBody($this->streamFactory->createStream(json_encode({}, \\JSON_THROW_ON_ERROR)));",
+                    info.ty.encode(&format!("${var}"), false, IN_CLIENT, cfg)
                 ));
                 guarded(&mut body, nullable && info.ty != Ty::Mixed, &var, lines);
             } else if let Some((ct, _)) = content.and_then(|c| c.iter().next()) {
@@ -870,11 +877,16 @@ impl<'a> Gen<'a> {
                 } else {
                     optional_sig.push(format!("{decl} ${var} = null"));
                 }
-                let set = format!(
-                    "$request = $request->withHeader('Content-Type', {})->withBody(\\is_string(${var}) ? $this->streamFactory->createStream(${var}) : ${var});",
-                    php_str(ct)
-                );
-                guarded(&mut body, !required, &var, vec![set]);
+                let lines = vec![
+                    format!(
+                        "$request = $request->withHeader('Content-Type', {});",
+                        php_str(ct)
+                    ),
+                    format!(
+                        "$request = $request->withBody(\\is_string(${var}) ? $this->streamFactory->createStream(${var}) : ${var});"
+                    ),
+                ];
+                guarded(&mut body, !required, &var, lines);
             }
         }
 
@@ -929,14 +941,14 @@ impl<'a> Gen<'a> {
                 || success_tys.iter().any(|t| t.is_none()));
         let returns = match &ret {
             None => "void".to_string(),
-            Some(t) if returns_null => t.nullable_decl(M),
-            Some(t) => t.decl(M),
+            Some(t) if returns_null => t.nullable_decl(IN_CLIENT),
+            Some(t) => t.decl(IN_CLIENT),
         };
 
         let stmt = |r: &Resp, validates: &mut bool| -> String {
             let decoded =
                 r.ty.as_ref()
-                    .map(|t| t.decode("$this->decodeBody($response)", M));
+                    .map(|t| t.decode("$this->decodeBody($response)", IN_CLIENT));
             match (r.success, decoded) {
                 (true, Some(d)) if cfg.validation && r.ty.as_ref().is_some_and(Ty::has_model) => {
                     *validates = true;
@@ -1010,7 +1022,7 @@ impl<'a> Gen<'a> {
         if let Some(t) = ret.as_ref().filter(|t| t.is_array()) {
             doc.push(format!(
                 "@return {}{}",
-                t.doc(M),
+                t.doc(IN_CLIENT),
                 if returns_null { "|null" } else { "" }
             ));
         }
@@ -1041,9 +1053,9 @@ fn push_param(
     nullable: bool,
 ) {
     let decl = if nullable {
-        ty.nullable_decl(M)
+        ty.nullable_decl(IN_CLIENT)
     } else {
-        ty.decl(M)
+        ty.decl(IN_CLIENT)
     };
     if required {
         required_sig.push(format!("{decl} ${var}"));
@@ -1053,7 +1065,7 @@ fn push_param(
     if ty.is_array() {
         docs.push(format!(
             "@param {}{} ${var}",
-            ty.doc(M),
+            ty.doc(IN_CLIENT),
             if nullable { "|null" } else { "" }
         ));
     }
