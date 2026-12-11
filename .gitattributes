@@ -1,0 +1,7 @@
+# Keep the Composer dist small: it only needs the PHP wrapper (the binary is downloaded) and the templates.
+/.github export-ignore
+/src export-ignore
+/tests export-ignore
+/Cargo.toml export-ignore
+/Cargo.lock export-ignore
+/.gitattributes export-ignore

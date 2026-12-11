@@ -1,0 +1,103 @@
+openapi: 3.0.3
+info: {title: Pets, version: 1.0.0}
+servers:
+  - url: https://api.example.com/{version}/
+    variables: {version: {default: v1}}
+paths:
+  /pets:
+    get:
+      operationId: listPets
+      summary: List pets
+      tags: [pets]
+      parameters:
+        - {name: status, in: query, schema: {$ref: '#/components/schemas/PetStatus'}}
+        - {name: tags, in: query, schema: {type: array, items: {type: string}}}
+        - {name: limit, in: query, required: true, schema: {type: integer, maximum: 100}}
+        - {name: X-Request-Id, in: header, schema: {type: string}}
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/Pet'}}
+    post:
+      operationId: createPet
+      tags: [pets]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/NewPet'}
+      responses:
+        '201': {description: created, content: {application/json: {schema: {$ref: '#/components/schemas/Pet'}}}}
+        '422': {description: invalid, content: {application/problem+json: {schema: {$ref: '#/components/schemas/Error'}}}}
+  /pets/{petId}:
+    parameters:
+      - {name: petId, in: path, required: true, schema: {type: integer}}
+    get:
+      operationId: getPet
+      responses:
+        '200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Pet'}}}}
+        '404': {description: not found, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        5XX: {description: server error}
+    delete:
+      operationId: deletePet
+      tags: [admin]
+      responses:
+        '204': {description: deleted}
+  /pets/{petId}/photo:
+    put:
+      operationId: uploadPhoto
+      parameters: [{name: petId, in: path, required: true, schema: {type: string}}]
+      requestBody: {content: {image/png: {schema: {type: string, format: binary}}}}
+      responses: {'204': {description: ok}}
+components:
+  schemas:
+    PetStatus: {type: string, enum: [available, pending, sold, in-stock]}
+    NewPet:
+      type: object
+      description: A pet to create. Contains */ to test escaping.
+      required: [name, vaccinated, tags]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 50}
+        chipId: {type: string, pattern: '^[A-Z]{2}/\d{6}$'}
+        vaccinated: {type: boolean}
+        birthDate: {type: string, format: date}
+        tags:
+          type: array
+          nullable: true
+          items: {type: string, maxLength: 10}
+        owner:
+          type: object
+          required: [email]
+          properties:
+            email: {type: string, format: email}
+            phone: {type: string, nullable: true}
+        attributes:
+          type: object
+          additionalProperties: {type: integer}
+        size: {type: string, enum: [S, M, L]}
+    Pet:
+      allOf:
+        - $ref: '#/components/schemas/NewPet'
+        - type: object
+          required: [id, status, createdAt]
+          properties:
+            id: {type: integer, format: int64, minimum: 1}
+            status: {$ref: '#/components/schemas/PetStatus'}
+            createdAt: {type: string, format: date-time}
+            parent:
+              nullable: true
+              allOf: [{$ref: '#/components/schemas/Pet'}]
+            friends: {type: array, items: {$ref: '#/components/schemas/Pet'}}
+            extra: {}
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: {type: integer}
+        message: {type: string}
+    List:
+      type: object
+      properties:
+        items: {type: array, items: {type: string}}

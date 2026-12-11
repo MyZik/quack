@@ -1,0 +1,94 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/*
+ * Runs the native quack binary for this platform, downloading it from the GitHub release on first use.
+ * Set QUACK_BINARY to use a binary of your own (offline CI, unsupported platforms).
+ */
+
+const PACKAGE = 'myzik/quack';
+const REPOSITORY = 'MyZik/quack';
+
+function fail(string $message): never
+{
+    fwrite(STDERR, "quack: $message\n");
+    exit(1);
+}
+
+function packageVersion(): string
+{
+    $autoload = $GLOBALS['_composer_autoload_path'] ?? __DIR__ . '/../vendor/autoload.php';
+    if (is_file($autoload)) {
+        require_once $autoload;
+    }
+    $version = class_exists(Composer\InstalledVersions::class)
+        ? Composer\InstalledVersions::getPrettyVersion(PACKAGE)
+        : null;
+    if (null === $version || str_starts_with($version, 'dev-')) {
+        fail("no release binary for version \"$version\"; build it with `cargo build --release` and set QUACK_BINARY.");
+    }
+
+    return $version;
+}
+
+function download(string $url): string
+{
+    $data = @file_get_contents($url, false, stream_context_create(['http' => ['timeout' => 60]]));
+    if (false === $data) {
+        fail("download failed: $url\nSet QUACK_BINARY to a local binary if GitHub is not reachable.");
+    }
+
+    return $data;
+}
+
+function resolveBinary(): string
+{
+    $local = __DIR__ . '/../target/release/quack';
+    if (is_file($local)) {
+        return $local; // working on quack itself
+    }
+
+    $os = match (PHP_OS_FAMILY) {
+        'Darwin' => 'darwin',
+        'Linux' => 'linux',
+        default => fail('unsupported OS ' . PHP_OS_FAMILY . '; set QUACK_BINARY.'),
+    };
+    $arch = match (strtolower(php_uname('m'))) {
+        'x86_64', 'amd64' => 'x86_64',
+        'arm64', 'aarch64' => 'aarch64',
+        default => fail('unsupported architecture ' . php_uname('m') . '; set QUACK_BINARY.'),
+    };
+    $version = packageVersion();
+    $asset = "quack-$os-$arch";
+    $path = __DIR__ . "/../var/$asset-$version";
+    if (is_file($path)) {
+        return $path;
+    }
+
+    $url = 'https://github.com/' . REPOSITORY . "/releases/download/$version/$asset";
+    fwrite(STDERR, "quack: downloading $url\n");
+    $binary = download($url);
+    $expected = trim(download("$url.sha256"));
+    if (!hash_equals($expected, hash('sha256', $binary))) {
+        fail("checksum mismatch for $url");
+    }
+
+    if (!is_dir(dirname($path)) && !mkdir(dirname($path), 0o755, true) && !is_dir(dirname($path))) {
+        fail('cannot create ' . dirname($path));
+    }
+    $tmp = $path . '.' . getmypid();
+    file_put_contents($tmp, $binary);
+    chmod($tmp, 0o755);
+    rename($tmp, $path); // atomic, so parallel runs never execute a half-written file
+
+    return $path;
+}
+
+$binary = getenv('QUACK_BINARY') ?: resolveBinary();
+$process = proc_open([$binary, ...array_slice($argv, 1)], [STDIN, STDOUT, STDERR], $pipes);
+if (false === $process) {
+    fail("cannot run $binary");
+}
+exit(proc_close($process));

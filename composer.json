@@ -1,0 +1,17 @@
+{
+    "name": "myzik/quack",
+    "description": "Fast OpenAPI to PHP client and model generator (native Rust binary). Drop-in config compatible with jane-php.",
+    "type": "library",
+    "license": "MIT",
+    "keywords": ["openapi", "generator", "client", "psr-18", "jane", "codegen"],
+    "require": {
+        "php": ">=8.2"
+    },
+    "suggest": {
+        "psr/http-client": "Required by the generated client",
+        "psr/http-factory": "Required by the generated client",
+        "symfony/http-client": "PSR-18 client and PSR-17 factories in one (Psr18Client)",
+        "symfony/validator": "Required when the validation option is enabled"
+    },
+    "bin": ["bin/quack"]
+}

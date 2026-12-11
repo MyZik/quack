@@ -1,0 +1,4 @@
+/target
+/var
+/tests/php/vendor
+/tests/php/composer.lock

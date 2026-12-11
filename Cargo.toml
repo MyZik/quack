@@ -1,0 +1,24 @@
+[package]
+name = "quack"
+version = "0.1.0"
+edition = "2024"
+description = "Generate PHP API clients and models from OpenAPI specs"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+heck = "0.5.0"
+indexmap = "2.14.2"
+minijinja = { version = "2", features = ["loader"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+serde_yaml = "0.9.34"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

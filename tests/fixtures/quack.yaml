@@ -1,0 +1,5 @@
+openapi-file: petstore.yaml
+namespace: Acme\PetClient
+directory: ../../target/fixture-out
+validation: true
+use-fixer: true

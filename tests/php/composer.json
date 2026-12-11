@@ -1,0 +1,12 @@
+{
+    "name": "myzik/quack-tests",
+    "description": "Runtime check of generated code",
+    "type": "project",
+    "require": {
+        "php": ">=8.2",
+        "nyholm/psr7": "^1.8",
+        "psr/http-client": "^1.0",
+        "symfony/validator": "^7.0"
+    },
+    "config": {"sort-packages": true}
+}
