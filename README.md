@@ -15,6 +15,8 @@ composer require psr/http-client psr/http-factory   # used by the generated clie
 composer require symfony/validator                    # only with `validation: true`
 ```
 
+Requires PHP 8.2 or newer; CI tests the generated code on PHP 8.2–8.5.
+
 On first run, `vendor/bin/quack` downloads the binary for your platform (Linux/macOS, x86_64/arm64) from the GitHub release. To skip the download, set `QUACK_BINARY=/path/to/quack`. That helps for offline CI and other platforms (`cargo build --release`).
 
 ## Usage
