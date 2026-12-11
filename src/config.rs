@@ -102,5 +102,38 @@ pub fn load(path: &Path) -> Result<Config> {
     cfg.directory = base.join(&cfg.directory);
     cfg.templates = cfg.templates.map(|t| base.join(t));
     cfg.namespace = cfg.namespace.trim_matches('\\').to_string();
+    for (option, value) in [
+        ("namespace", &cfg.namespace),
+        ("client-class", &cfg.client_class),
+    ]
+    .into_iter()
+    .chain(cfg.rename.values().map(|v| ("rename", v)))
+    {
+        let segments: Vec<&str> = value.split('\\').collect();
+        if segments.iter().any(|s| !is_identifier(s))
+            || (option != "namespace" && segments.len() > 1)
+        {
+            bail!("invalid {option} \"{value}\" in {}", path.display());
+        }
+    }
     Ok(cfg)
+}
+
+fn is_identifier(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && chars.all(|c| c.is_alphanumeric() || c == '_')
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn identifiers() {
+        assert!(super::is_identifier("Pets_2"));
+        assert!(
+            !super::is_identifier("")
+                && !super::is_identifier("2Pets")
+                && !super::is_identifier("Pe-ts")
+        );
+    }
 }
