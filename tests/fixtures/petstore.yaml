@@ -51,6 +51,45 @@ paths:
       parameters: [{name: petId, in: path, required: true, schema: {type: string}}]
       requestBody: {content: {image/png: {schema: {type: string, format: binary}}}}
       responses: {'204': {description: ok}}
+  /animals:
+    post:
+      operationId: adoptAnimal
+      parameters:
+        - {name: session, in: cookie, required: true, schema: {type: string}}
+        - {name: lang, in: cookie, schema: {type: string}}
+        - name: filter
+          in: query
+          style: deepObject
+          schema: {type: object, properties: {species: {type: string}, minAge: {type: integer}}}
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [name, photo]
+              properties:
+                name: {type: string}
+                photo: {type: string, format: binary}
+                tags: {type: array, items: {type: string}}
+                meta: {type: object, properties: {source: {type: string}}}
+      responses:
+        '200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Animal'}}}}
+  /login:
+    post:
+      operationId: login
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: {type: string}
+                password: {type: string}
+                remember: {type: boolean}
+      responses: {'204': {description: ok}}
 components:
   schemas:
     PetStatus: {type: string, enum: [available, pending, sold, in-stock]}
@@ -77,6 +116,8 @@ components:
           type: object
           additionalProperties: {type: integer}
         size: {type: string, enum: [S, M, L]}
+        code: {anyOf: [{type: string}, {type: integer}, {type: 'null'}]}
+        weight: {type: number, enum: [0.5, 1.5]}
     Pet:
       allOf:
         - $ref: '#/components/schemas/NewPet'
@@ -97,6 +138,19 @@ components:
       properties:
         code: {type: integer}
         message: {type: string}
+    Cat:
+      type: object
+      required: [petType, name]
+      properties:
+        petType: {type: string}
+        name: {type: string}
+    Animal:
+      oneOf:
+        - $ref: '#/components/schemas/Cat'
+        - $ref: 'shared.yaml#/components/schemas/Dog'
+      discriminator:
+        propertyName: petType
+        mapping: {cat: '#/components/schemas/Cat'}
     List:
       type: object
       properties:

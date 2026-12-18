@@ -28,10 +28,19 @@ pub enum Ty {
     Mixed,
     DateTime,
     Date,
+    /// `format: binary`; a stream becomes a file part in multipart bodies.
+    Binary,
     Model(String),
     Enum(String),
     List(Box<Ty>),
     Map(Box<Ty>),
+    /// `oneOf`/`anyOf` of scalar types.
+    Union(Vec<Ty>),
+    /// `oneOf`/`anyOf` of models picked by a discriminator property: (value, class) pairs.
+    OneOf {
+        prop: String,
+        cases: Vec<(String, String)>,
+    },
 }
 
 impl Ty {
@@ -46,12 +55,25 @@ impl Ty {
             Ty::Model(c) => format!("{}{c}", p.model),
             Ty::Enum(c) => format!("{}{c}", p.enumeration),
             Ty::List(_) | Ty::Map(_) => "array".into(),
+            Ty::Binary => "\\Psr\\Http\\Message\\StreamInterface|string".into(),
+            Ty::Union(ts) => ts.iter().map(|t| t.decl(p)).collect::<Vec<_>>().join("|"),
+            Ty::OneOf { cases, .. } => {
+                let mut classes: Vec<String> = vec![];
+                for (_, c) in cases {
+                    let c = format!("{}{c}", p.model);
+                    if !classes.contains(&c) {
+                        classes.push(c);
+                    }
+                }
+                classes.join("|")
+            }
         }
     }
 
     pub fn nullable_decl(&self, p: Px) -> String {
         match self {
             Ty::Mixed => "mixed".into(),
+            Ty::Binary | Ty::Union(_) | Ty::OneOf { .. } => format!("{}|null", self.decl(p)),
             _ => format!("?{}", self.decl(p)),
         }
     }
@@ -79,7 +101,7 @@ impl Ty {
 
     pub fn has_model(&self) -> bool {
         match self {
-            Ty::Model(_) => true,
+            Ty::Model(_) | Ty::OneOf { .. } => true,
             Ty::List(t) | Ty::Map(t) => t.has_model(),
             _ => false,
         }
@@ -88,7 +110,9 @@ impl Ty {
     /// JSON-decoded value can be used as-is.
     pub fn identity(&self) -> bool {
         match self {
-            Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Mixed => true,
+            Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Mixed | Ty::Binary | Ty::Union(_) => {
+                true
+            }
             Ty::List(t) | Ty::Map(t) => t.identity(),
             _ => false,
         }
@@ -103,6 +127,19 @@ impl Ty {
             Ty::DateTime | Ty::Date => format!("new \\DateTimeImmutable({e})"),
             Ty::Model(c) => format!("{}{c}::fromArray({e})", p.model),
             Ty::Enum(c) => format!("{}{c}::from({e})", p.enumeration),
+            Ty::OneOf { prop, cases } => {
+                let arms: Vec<String> = cases
+                    .iter()
+                    .map(|(v, c)| format!("{} => {}{c}::fromArray($d)", php_str(v), p.model))
+                    .collect();
+                let msg = php_str(&format!("Unknown \"{prop}\" discriminator value."));
+                format!(
+                    "(static fn (array $d): {} => match ($d[{}] ?? null) {{ {}, default => throw new \\UnexpectedValueException({msg}) }})({e})",
+                    self.decl(p),
+                    php_str(prop),
+                    arms.join(", ")
+                )
+            }
             // First-class callables where the item decoder is a plain static call (mago prefers them).
             Ty::List(t) | Ty::Map(t) if matches!(**t, Ty::Model(_) | Ty::Enum(_)) => {
                 let method = if matches!(**t, Ty::Model(_)) {
@@ -125,22 +162,29 @@ impl Ty {
 
     /// PHP expression turning `e` (of this type, maybe null) into a JSON-encodable value.
     pub fn encode(&self, e: &str, nullable: bool, p: Px, cfg: &Config) -> String {
-        if self.identity() {
+        if self.identity() && !matches!(self, Ty::Map(_)) {
             return e.into();
         }
         let arrow = if nullable { "?->" } else { "->" };
         match self {
             Ty::DateTime => format!("{e}{arrow}format({})", php_str(&cfg.date_format)),
             Ty::Date => format!("{e}{arrow}format({})", php_str(&cfg.full_date_format)),
-            Ty::Model(_) => format!("{e}{arrow}toArray()"),
+            Ty::Model(_) | Ty::OneOf { .. } => format!("{e}{arrow}toArray()"),
             Ty::Enum(_) => format!("{e}{arrow}value"),
             Ty::List(t) | Ty::Map(t) => {
-                // shortcut: an empty map encodes as JSON [] instead of {}; wrap in (object) if an API rejects that
-                let map = format!(
-                    "array_map(static fn ({} $v): mixed => {}, {e})",
-                    t.decl(p),
-                    t.encode("$v", false, p, cfg)
-                );
+                let mut map = if t.identity() {
+                    e.to_string()
+                } else {
+                    format!(
+                        "array_map(static fn ({} $v): mixed => {}, {e})",
+                        t.decl(p),
+                        t.encode("$v", false, p, cfg)
+                    )
+                };
+                // An empty PHP array encodes as JSON [], but a map must be {}.
+                if matches!(self, Ty::Map(_)) {
+                    map = format!("([] === {e} ? new \\stdClass() : {map})");
+                }
                 if nullable {
                     format!("null === {e} ? null : {map}")
                 } else {

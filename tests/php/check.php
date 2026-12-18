@@ -8,7 +8,13 @@ use Acme\PetClient\Client;
 use Acme\PetClient\Exception\ApiException;
 use Acme\PetClient\Exception\UnexpectedStatusCodeException;
 use Acme\PetClient\Exception\ValidationException;
+use Acme\PetClient\Model\AdoptAnimalFilter;
+use Acme\PetClient\Model\AdoptAnimalRequest;
+use Acme\PetClient\Model\AdoptAnimalRequestMeta;
+use Acme\PetClient\Model\Cat;
+use Acme\PetClient\Model\Dog;
 use Acme\PetClient\Model\Error;
+use Acme\PetClient\Model\LoginRequest;
 use Acme\PetClient\Model\NewPet;
 use Acme\PetClient\Model\NewPetOwner;
 use Acme\PetClient\Model\Pet;
@@ -89,6 +95,8 @@ check(!array_key_exists('chipId', $out), 'optional null is skipped');
 check('in-stock' === $out['status'] && 4 === $out['attributes']['legs'], 'enum/map encoded');
 check(['email' => 'a@example.com'] === $out['owner'], 'nested optional null skipped');
 throws(static fn () => Pet::fromArray(['name' => 'x']), UnexpectedValueException::class);
+check('{}' === json_encode(Pet::fromArray(['attributes' => []] + $petJson)->toArray()['attributes']), 'empty map encodes as {}');
+check(12 === Pet::fromArray(['code' => 12] + $petJson)->code && 'x' === Pet::fromArray(['code' => 'x'] + $petJson)->code, 'scalar union');
 check(null === Pet::fromArray(['birthDate' => ''] + $petJson)->birthDate, 'empty optional date is null, not now');
 throws(static fn () => Pet::fromArray(['createdAt' => ''] + $petJson), UnexpectedValueException::class);
 
@@ -100,6 +108,8 @@ $paths = array_map(static fn ($v) => $v->getPropertyPath(), iterator_to_array($v
 sort($paths);
 check(['chipId', 'name', 'owner.email', 'tags[0]'] === $paths, 'violations: ' . implode(',', $paths));
 check(0 === count($validator->validate(new NewPet(name: 'ok', vaccinated: true, tags: null, chipId: 'AB/123456'))), 'pattern with slash matches');
+check(1 === count($validator->validate(new NewPet(name: 'ok', vaccinated: true, tags: null, weight: 0.7))), 'float enum checked');
+check(0 === count($validator->validate(new NewPet(name: 'ok', vaccinated: true, tags: null, weight: 1.5))), 'float enum value accepted');
 
 // Client.
 $factory = new Psr17Factory();
@@ -128,5 +138,34 @@ $client($http)->deletePet(5);
 check('https://api.example.com/v1/pets/5' === (string) $http->request->getUri(), 'path param');
 $client($http)->uploadPhoto('a/b', 'PNG');
 check(str_ends_with((string) $http->request->getUri(), '/pets/a%2Fb/photo') && 'PNG' === (string) $http->request->getBody(), 'raw body + encoded path');
+
+// Discriminated union, external $ref, cookies, deepObject query, multipart body.
+$http = new FakeHttp($json(200, ['petType' => 'Dog', 'bark' => true, 'owner' => ['name' => 'Ann']]));
+$dog = $client($http)->adoptAnimal(
+    session: 'a b',
+    body: new AdoptAnimalRequest(name: 'Bo', photo: $factory->createStream('PNG'), tags: ['x', 'y'], meta: new AdoptAnimalRequestMeta(source: 'web')),
+    filter: new AdoptAnimalFilter(species: 'dog', minAge: 2),
+);
+check($dog instanceof Dog && 'Ann' === $dog->owner?->name, 'implicit discriminator value + external model');
+check('session=a%20b' === $http->request->getHeaderLine('Cookie'), 'cookie: ' . $http->request->getHeaderLine('Cookie'));
+check('https://api.example.com/v1/animals?filter%5Bspecies%5D=dog&filter%5BminAge%5D=2' === (string) $http->request->getUri(), 'deepObject: ' . $http->request->getUri());
+check(1 === preg_match('/^multipart\/form-data; boundary=(\w+)$/', $http->request->getHeaderLine('Content-Type'), $m), 'multipart content type');
+$b = $m[1];
+$expected = "--$b\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nBo\r\n"
+    . "--$b\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"photo\"\r\nContent-Type: application/octet-stream\r\n\r\nPNG\r\n"
+    . "--$b\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\nx\r\n"
+    . "--$b\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\ny\r\n"
+    . "--$b\r\nContent-Disposition: form-data; name=\"meta\"\r\nContent-Type: application/json\r\n\r\n{\"source\":\"web\"}\r\n"
+    . "--$b--\r\n";
+check($expected === (string) $http->request->getBody(), 'multipart body: ' . $http->request->getBody());
+$cat = $client(new FakeHttp($json(200, ['petType' => 'cat', 'name' => 'Tom'])))->adoptAnimal(session: 's', body: new AdoptAnimalRequest(name: 'Tom', photo: 'raw'));
+check($cat instanceof Cat && 'Tom' === $cat->name, 'mapped discriminator value');
+throws(static fn () => $client(new FakeHttp($json(200, ['petType' => 'fish'])))->adoptAnimal(session: 's', body: new AdoptAnimalRequest(name: 'x', photo: 'y')), UnexpectedValueException::class);
+
+// Form body.
+$http = new FakeHttp(new Response(204));
+$client($http)->login(new LoginRequest(username: 'a b', password: 'p&q', remember: true));
+check('username=a%20b&password=p%26q&remember=true' === (string) $http->request->getBody(), 'form body: ' . $http->request->getBody());
+check('application/x-www-form-urlencoded' === $http->request->getHeaderLine('Content-Type'), 'form content type');
 
 echo "OK\n";

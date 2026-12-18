@@ -145,6 +145,9 @@ pub struct Api {
     pub operations: Vec<Operation>,
     pub base_uri: Option<String>,
     pub uses: Vec<String>,
+    /// The client needs the `cookieHeader()` / `multipartBody()` helpers.
+    pub cookies: bool,
+    pub multipart: bool,
 }
 
 struct TyInfo {
@@ -170,7 +173,12 @@ struct Resp {
     success: bool,
 }
 
+/// Loads the spec and inlines external `$ref`s.
 pub fn load_spec(path: &Path) -> Result<Value> {
+    crate::bundle::bundle(load_file(path)?, path)
+}
+
+pub fn load_file(path: &Path) -> Result<Value> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     if path.extension().is_some_and(|e| e == "json") {
@@ -223,15 +231,17 @@ pub fn analyze(root: &Value, cfg: &Config) -> Result<Api> {
         enums: vec![],
         uses_stream: false,
         uses_unexpected: false,
+        uses_cookies: false,
+        uses_multipart: false,
         depth: 0,
     };
 
     // Register every component class first so (recursive) $refs resolve while building.
     let mut todo = vec![];
-    if let Some(schemas) = root
-        .pointer("/components/schemas")
-        .and_then(Value::as_object)
-    {
+    for base in ["components/schemas", crate::bundle::EXTERNAL] {
+        let Some(schemas) = root.pointer(&format!("/{base}")).and_then(Value::as_object) else {
+            continue;
+        };
         for (name, s) in schemas {
             let is_enum = cfg.enum_classes && enum_backing(s).is_some();
             if !is_enum && !is_object_like(s) {
@@ -241,10 +251,7 @@ pub fn analyze(root: &Value, cfg: &Config) -> Result<Api> {
                 Some(c) => g.reserve(c),
                 None => g.class_name(name),
             };
-            let r = format!(
-                "#/components/schemas/{}",
-                name.replace('~', "~0").replace('/', "~1")
-            );
+            let r = format!("#/{base}/{}", name.replace('~', "~0").replace('/', "~1"));
             g.refs.insert(
                 r,
                 if is_enum {
@@ -271,6 +278,10 @@ pub fn analyze(root: &Value, cfg: &Config) -> Result<Api> {
         "scalar",
         "decodebody",
         "validate",
+        "formencode",
+        "formpairs",
+        "cookieheader",
+        "multipartbody",
     ]
     .map(String::from)
     .into();
@@ -342,6 +353,8 @@ pub fn analyze(root: &Value, cfg: &Config) -> Result<Api> {
         operations,
         base_uri,
         uses,
+        cookies: g.uses_cookies,
+        multipart: g.uses_multipart,
     })
 }
 
@@ -373,6 +386,8 @@ struct Gen<'a> {
     enums: Vec<EnumDef>,
     uses_stream: bool,
     uses_unexpected: bool,
+    uses_cookies: bool,
+    uses_multipart: bool,
     depth: usize,
 }
 
@@ -454,13 +469,25 @@ impl<'a> Gen<'a> {
             if let Some(variants) = s.get(key).and_then(Value::as_array) {
                 let non_null: Vec<&'a Value> =
                     variants.iter().filter(|v| !is_null_schema(v)).collect();
+                let nullable = nullable || non_null.len() < variants.len();
                 if non_null.len() == 1 {
                     let mut info = self.schema_ty(non_null[0], ctx)?;
-                    info.nullable |= nullable || non_null.len() < variants.len();
+                    info.nullable |= nullable;
                     return Ok(info);
                 }
-                // shortcut: real unions become mixed; add discriminator support when a spec needs typed unions
-                return Ok(TyInfo::mixed());
+                let ty = match self.discriminated(s, &non_null) {
+                    Some(ty) => Some(ty),
+                    None => self.scalar_union(&non_null)?,
+                };
+                // Models without a discriminator cannot be told apart reliably, so they stay mixed.
+                return Ok(match ty {
+                    Some(ty) => TyInfo {
+                        ty,
+                        nullable,
+                        constraints: vec![],
+                    },
+                    None => TyInfo::mixed(),
+                });
             }
         }
         if let Some(backing) = enum_backing(s) {
@@ -494,6 +521,7 @@ impl<'a> Gen<'a> {
             Some("string") => match s.get("format").and_then(Value::as_str) {
                 Some("date-time") => Ty::DateTime,
                 Some("date") => Ty::Date,
+                Some("binary") => Ty::Binary,
                 format => {
                     push_args(
                         &mut c,
@@ -551,11 +579,90 @@ impl<'a> Gen<'a> {
             },
             Some(_) => Ty::Mixed,
         };
+        // Enums that cannot be backed PHP enums (floats, mixed types) are checked by validation.
+        let values = enum_values(s);
+        if !values.is_empty() {
+            let values: Vec<String> = values.iter().map(|v| php_literal(v)).collect();
+            c.push(format!("Assert\\Choice([{}])", values.join(", ")));
+        }
         let nullable = nullable || ty == Ty::Mixed;
         Ok(TyInfo {
             ty,
             nullable,
             constraints: c,
+        })
+    }
+
+    /// Union of models picked by `discriminator.propertyName`; `None` if a variant is no model.
+    fn discriminated(&self, s: &Value, variants: &[&Value]) -> Option<Ty> {
+        let d = s.get("discriminator")?;
+        let prop = d.get("propertyName")?.as_str()?;
+        let model = |r: &str| match self.refs.get(r) {
+            Some(Ty::Model(c)) => Some(c.clone()),
+            _ => None,
+        };
+        let mut cases = vec![];
+        let mut mapped = HashSet::new();
+        for (value, target) in d
+            .get("mapping")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            let target = target.as_str()?;
+            let r = if target.starts_with('#') {
+                target.to_string()
+            } else {
+                format!(
+                    "#/components/schemas/{}",
+                    target.replace('~', "~0").replace('/', "~1")
+                )
+            };
+            cases.push((value.clone(), model(&r)?));
+            mapped.insert(r);
+        }
+        // Variants without a mapping entry use their schema name as value.
+        for v in variants {
+            let r = v.get("$ref")?.as_str()?;
+            if !mapped.contains(r) {
+                let name = r.rsplit('/').next()?.replace("~1", "/").replace("~0", "~");
+                cases.push((name, model(r)?));
+            }
+        }
+        (!cases.is_empty()).then(|| Ty::OneOf {
+            prop: prop.into(),
+            cases,
+        })
+    }
+
+    /// Union of plain scalar types like `string|int`; `None` if a variant is anything else.
+    fn scalar_union(&self, variants: &[&'a Value]) -> Result<Option<Ty>> {
+        let mut tys = vec![];
+        for v in variants {
+            let v = self.deref(v)?;
+            if ["enum", "oneOf", "anyOf", "allOf"]
+                .iter()
+                .any(|k| v.get(k).is_some())
+                || is_object_like(v)
+            {
+                return Ok(None);
+            }
+            let ty = match (type_of(v), v.get("format").and_then(Value::as_str)) {
+                (Some("string"), Some("date" | "date-time" | "binary")) => return Ok(None),
+                (Some("string"), _) => Ty::Str,
+                (Some("integer"), _) => Ty::Int,
+                (Some("number"), _) => Ty::Float,
+                (Some("boolean"), _) => Ty::Bool,
+                _ => return Ok(None),
+            };
+            if !tys.contains(&ty) {
+                tys.push(ty);
+            }
+        }
+        Ok(match tys.len() {
+            0 => None,
+            1 => tys.pop(),
+            _ => Some(Ty::Union(tys)),
         })
     }
 
@@ -779,14 +886,17 @@ impl<'a> Gen<'a> {
         }
 
         let (mut required_sig, mut optional_sig, mut param_docs) = (vec![], vec![], vec![]);
-        let (mut replacements, mut query, mut headers) = (vec![], vec![], vec![]);
+        let (mut replacements, mut query, mut headers, mut cookies) =
+            (vec![], vec![], vec![], vec![]);
         // locals of the generated method body must not be shadowed by parameters
-        let mut vars: HashSet<String> = ["this", "request", "response", "status"]
-            .map(String::from)
-            .into();
+        let mut vars: HashSet<String> = [
+            "this", "request", "response", "status", "cookie", "boundary",
+        ]
+        .map(String::from)
+        .into();
         for ((loc, pname), p) in &params {
-            if !matches!(loc.as_str(), "path" | "query" | "header") {
-                continue; // shortcut: cookie parameters are skipped; add them when an API needs them
+            if !matches!(loc.as_str(), "path" | "query" | "header" | "cookie") {
+                continue;
             }
             let required = loc == "path" || p.get("required") == Some(&Value::Bool(true));
             let info = match p.get("schema") {
@@ -811,7 +921,13 @@ impl<'a> Gen<'a> {
                     php_str(&format!("{{{pname}}}")),
                     info.ty.encode(&value, nullable, IN_CLIENT, cfg)
                 )),
+                // Objects become name[key]=value (deepObject), see buildUri().
                 "query" => query.push(format!(
+                    "{} => {}",
+                    php_str(pname),
+                    info.ty.encode(&value, nullable, IN_CLIENT, cfg)
+                )),
+                "cookie" => cookies.push(format!(
                     "{} => {}",
                     php_str(pname),
                     info.ty.encode(&value, nullable, IN_CLIENT, cfg)
@@ -834,11 +950,24 @@ impl<'a> Gen<'a> {
             let required = rb.get("required") == Some(&Value::Bool(true));
             let content = rb.get("content").and_then(Value::as_object);
             let var = unique("body", &mut vars);
-            if let Some((ct, media)) = content.and_then(|c| c.iter().find(|(ct, _)| is_json(ct))) {
+            // Preferred media type: JSON, then form, then multipart; anything else is passed through.
+            let structured = content.and_then(|c| {
+                [is_json, is_form, is_multipart]
+                    .iter()
+                    .find_map(|matches| c.iter().find(|(ct, _)| matches(ct)))
+            });
+            let mut typed = None;
+            if let Some((ct, media)) = structured {
                 let info = match media.get("schema") {
                     Some(s) => self.schema_ty(s, &format!("{ctx}Request"))?,
                     None => TyInfo::mixed(),
                 };
+                // Form and multipart need named fields, i.e. an object.
+                if is_json(ct) || matches!(info.ty, Ty::Model(_) | Ty::Map(_)) {
+                    typed = Some((ct, info));
+                }
+            }
+            if let Some((ct, info)) = typed {
                 let nullable = !required || info.nullable;
                 push_param(
                     &mut required_sig,
@@ -854,18 +983,39 @@ impl<'a> Gen<'a> {
                     validates = true;
                     lines.push(format!("$this->validate(${var});"));
                 }
+                let mut encoded = info.ty.encode(&format!("${var}"), false, IN_CLIENT, cfg);
+                if matches!(info.ty, Ty::Map(_)) && !is_json(ct) {
+                    encoded = format!("(array) {encoded}"); // empty maps encode as stdClass
+                }
                 // One call per statement: long chains are not formatted stably by mago.
-                lines.push(format!(
-                    "$request = $request->withHeader('Content-Type', {});",
-                    php_str(ct)
-                ));
-                lines.push(format!(
-                    "$request = $request->withBody($this->streamFactory->createStream(json_encode({}, \\JSON_THROW_ON_ERROR)));",
-                    info.ty.encode(&format!("${var}"), false, IN_CLIENT, cfg)
-                ));
+                if is_multipart(ct) {
+                    self.uses_multipart = true;
+                    self.uses_stream = true;
+                    lines.push("$boundary = bin2hex(random_bytes(16));".into());
+                    lines.push(format!(
+                        "$request = $request->withHeader('Content-Type', {} . $boundary);",
+                        php_str(&format!("{ct}; boundary="))
+                    ));
+                    lines.push(format!(
+                        "$request = $request->withBody($this->streamFactory->createStream(self::multipartBody($boundary, {encoded})));"
+                    ));
+                } else {
+                    lines.push(format!(
+                        "$request = $request->withHeader('Content-Type', {});",
+                        php_str(ct)
+                    ));
+                    let payload = if is_json(ct) {
+                        format!("json_encode({encoded}, \\JSON_THROW_ON_ERROR)")
+                    } else {
+                        format!("self::formEncode({encoded})")
+                    };
+                    lines.push(format!(
+                        "$request = $request->withBody($this->streamFactory->createStream({payload}));"
+                    ));
+                }
                 guarded(&mut body, nullable && info.ty != Ty::Mixed, &var, lines);
             } else if let Some((ct, _)) = content.and_then(|c| c.iter().next()) {
-                // shortcut: non-JSON bodies (form, multipart, binary) are passed through pre-encoded
+                // Other media types (binary, text …) are passed through pre-encoded.
                 self.uses_stream = true;
                 let decl = if required {
                     "StreamInterface|string"
@@ -976,6 +1126,16 @@ impl<'a> Gen<'a> {
             php_str(&method.to_uppercase())
         )];
         lines.extend(headers);
+        if !cookies.is_empty() {
+            self.uses_cookies = true;
+            lines.push(format!(
+                "$cookie = self::cookieHeader([{}]);",
+                cookies.join(", ")
+            ));
+            lines.push("if ('' !== $cookie) {".into());
+            lines.push("    $request = $request->withHeader('Cookie', $cookie);".into());
+            lines.push("}".into());
+        }
         if accepts_json {
             lines.push("$request = $request->withHeader('Accept', 'application/json');".into());
         }
@@ -1138,6 +1298,18 @@ fn is_json(content_type: &str) -> bool {
     ct == "application/json" || ct.ends_with("+json")
 }
 
+fn media_type(content_type: &str) -> &str {
+    content_type.split(';').next().unwrap_or("").trim()
+}
+
+fn is_form(content_type: &str) -> bool {
+    media_type(content_type) == "application/x-www-form-urlencoded"
+}
+
+fn is_multipart(content_type: &str) -> bool {
+    media_type(content_type) == "multipart/form-data"
+}
+
 fn type_of(s: &Value) -> Option<&str> {
     match s.get("type")? {
         Value::String(t) if t != "null" => Some(t),
@@ -1190,7 +1362,7 @@ fn enum_backing(s: &Value) -> Option<&'static str> {
     } else if values.iter().all(|v| v.is_i64()) {
         Some("int")
     } else {
-        None // shortcut: mixed/float enums stay plain types without enum checks
+        None // floats and mixed types: plain type with Assert\Choice, see schema_ty
     }
 }
 
@@ -1213,7 +1385,7 @@ fn ident(s: &str, prefix: &str) -> String {
 }
 
 /// PHP class/method names are case-insensitive, so uniqueness is checked case-insensitively.
-fn unique(base: &str, used: &mut HashSet<String>) -> String {
+pub fn unique(base: &str, used: &mut HashSet<String>) -> String {
     let mut name = base.to_string();
     let mut i = 2;
     while !used.insert(name.to_lowercase()) {

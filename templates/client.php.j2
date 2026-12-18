@@ -51,20 +51,98 @@ class {{ client_class }}
      */
     private function buildUri(string $path, array $query = []): string
     {
-        $pairs = [];
-        foreach ($query as $name => $value) {
-            if (null === $value) {
-                continue;
-            }
+        $query = self::formEncode($query);
 
-            // Arrays use OpenAPI's default form/explode style: name=a&name=b
-            foreach (\is_array($value) ? $value : [$value] as $item) {
-                $pairs[] = rawurlencode((string) $name) . '=' . rawurlencode(self::scalar($item));
+        return $this->baseUri . $path . ('' === $query ? '' : '?' . $query);
+    }
+
+    /**
+     * @param array<array-key, mixed> $values
+     */
+    private static function formEncode(array $values): string
+    {
+        $pairs = [];
+        foreach ($values as $name => $value) {
+            $pairs = [...$pairs, ...self::formPairs((string) $name, $value)];
+        }
+
+        return implode('&', $pairs);
+    }
+
+    /**
+     * Lists repeat the name (OpenAPI's default form/explode style: name=a&name=b),
+     * objects nest it (deepObject style: name[key]=value).
+     *
+     * @return list<string>
+     */
+    private static function formPairs(string $name, mixed $value): array
+    {
+        if ($value instanceof \stdClass) {
+            $value = (array) $value;
+        }
+        if (null === $value) {
+            return [];
+        }
+        if (!\is_array($value)) {
+            return [rawurlencode($name) . '=' . rawurlencode(self::scalar($value))];
+        }
+
+        $pairs = [];
+        foreach ($value as $key => $item) {
+            $pairs = [...$pairs, ...self::formPairs(array_is_list($value) ? $name : $name . '[' . $key . ']', $item)];
+        }
+
+        return $pairs;
+    }
+{% if api.cookies %}
+
+    /**
+     * @param array<string, mixed> $cookies
+     */
+    private static function cookieHeader(array $cookies): string
+    {
+        $pairs = [];
+        foreach ($cookies as $name => $value) {
+            if (null !== $value) {
+                $value = \is_array($value) ? implode(',', array_map(self::scalar(...), $value)) : self::scalar($value);
+                $pairs[] = $name . '=' . rawurlencode($value);
             }
         }
 
-        return $this->baseUri . $path . ([] === $pairs ? '' : '?' . implode('&', $pairs));
+        return implode('; ', $pairs);
     }
+{% endif %}
+{% if api.multipart %}
+
+    /**
+     * Streams become file parts, arrays and objects JSON parts, lists repeat the field.
+     *
+     * @param array<array-key, mixed> $fields
+     */
+    private static function multipartBody(string $boundary, array $fields): string
+    {
+        $body = '';
+        foreach ($fields as $name => $value) {
+            $field = addcslashes((string) $name, '"\\');
+            foreach (\is_array($value) && array_is_list($value) ? $value : [$value] as $item) {
+                if (null === $item) {
+                    continue;
+                }
+                $body .= '--' . $boundary . "\r\n" . 'Content-Disposition: form-data; name="' . $field . '"';
+                if ($item instanceof StreamInterface) {
+                    $body .= '; filename="' . $field . '"' . "\r\nContent-Type: application/octet-stream\r\n\r\n" . $item;
+                } elseif (\is_array($item) || $item instanceof \stdClass) {
+                    $body .= "\r\nContent-Type: application/json\r\n\r\n" . json_encode($item, \JSON_THROW_ON_ERROR);
+                } else {
+                    $body .= "\r\n\r\n" . self::scalar($item);
+                }
+                $body .= "\r\n";
+            }
+        }
+
+        return $body . '--' . $boundary . "--\r\n";
+    }
+{% endif %}
 
     private static function scalar(mixed $value): string
     {

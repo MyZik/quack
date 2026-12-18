@@ -37,17 +37,17 @@ fn generated_code_runs_in_php() {
 
     let summary = run(&["generate", "--config-file", config.to_str().unwrap()]);
     assert!(
-        summary.contains("5 models, 2 enums, 5 operations"),
+        summary.contains("12 models, 2 enums, 7 operations"),
         "{summary}"
     );
     assert!(summary.contains("1 deleted"), "{summary}");
     assert!(out.join("Mine.php").exists() && !out.join("Model/Gone.php").exists());
-    assert!(run(&["generate", "-c", config.to_str().unwrap()]).contains("11 unchanged"));
+    assert!(run(&["generate", "-c", config.to_str().unwrap()]).contains("18 unchanged"));
 
     let plain = tmp.path().join("plain.yaml");
     let spec = root.join("tests/fixtures/petstore.yaml");
     std::fs::write(&plain, format!("openapi-file: {}\nnamespace: P\ndirectory: plain\nvalidation: true\nenum-classes: false\npost-generate: [\"touch {{directory}}/hook-ran\"]\n", spec.display())).unwrap();
-    assert!(run(&["generate", "-c", plain.to_str().unwrap()]).contains("5 models, 0 enums"));
+    assert!(run(&["generate", "-c", plain.to_str().unwrap()]).contains("12 models, 0 enums"));
     assert!(
         tmp.path().join("plain/hook-ran").exists(),
         "post-generate ran"

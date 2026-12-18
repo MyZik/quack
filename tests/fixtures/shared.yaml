@@ -1,0 +1,14 @@
+# Referenced from petstore.yaml to test external $refs, including refs inside this file.
+components:
+  schemas:
+    Dog:
+      type: object
+      required: [petType]
+      properties:
+        petType: {type: string}
+        bark: {type: boolean}
+        owner: {$ref: '#/components/schemas/Owner'}
+    Owner:
+      type: object
+      properties:
+        name: {type: string}

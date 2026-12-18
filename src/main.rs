@@ -1,4 +1,5 @@
 mod analyze;
+mod bundle;
 mod config;
 mod render;
 mod ty;
